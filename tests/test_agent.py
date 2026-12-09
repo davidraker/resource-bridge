@@ -540,3 +540,17 @@ def test_no_seed_without_a_policy_from_a_bus_source_or_once_stopped(world):
     bridge = a.bridges['pv_to_mirror']
     a._stop_bridge(bridge)
     assert bridge.seeder.assembler() is None                       # a stopped bridge's late seed finds nothing to seed
+
+
+def test_a_later_stage_s_registers_are_required_as_the_device_points_they_come_from(world):
+    """A register a later stage reads ('/702.VNom' in a SunSpec stage) is required as the device point that feeds it,
+    and one no stage produces ('/DECP.HzNom') is not required at all, so the driver is never asked for it."""
+    a, fake = world
+    fake.chains[('fake_pv', 'fake_mirror')] = [
+        {'#': 'transform(device_values())', '701': {'W': 'transform[W]()'}, '702': {'VNom': 'transform[VNom]()'}},
+        {'M_W': "transform[701, W](scale_reg('/702.VNom'))", 'M_Hz': "transform[701, W](scale_reg('/DECP.HzNom'))"}]
+    configure(a, delivery={'kind': 'complete'})
+    bridge = a.bridges['pv_to_mirror']
+    fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1}, {}])
+    assert {'W', 'VNom'} <= bridge.assembler.required and bridge.assembler.context == {'VNom'}
+    assert not {'702', 'DECP'} & bridge.assembler.required

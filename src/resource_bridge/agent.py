@@ -465,11 +465,12 @@ class ResourceBridgeAgent(Agent):
                       list(resolved.get('path') or [bridge.source.format, bridge.target.format]), float(resolved.get('retention', 1.0)))
         bridge.chains[key] = chain
         if bridge.assembler is not None and resolved.get('transform'):
-            # The fields the chain reads are what a complete/merge/trigger policy waits for or fills in, the registers
-            # its expressions refer to (a scale factor, a rating) included; complete does not wait for those.
+            # The fields the chain reads are what a complete/merge/trigger policy waits for or fills in, and so are the
+            # source fields the registers its expressions refer to come from (a scale factor, a rating, traced back
+            # from a later stage); complete does not wait for those.
             sources = parser.field_map(resolved['transform']).sources()
             read = frozenset(str(src[0]) for src in sources if src and str(src[0]) != '#')
-            references = frozenset(ref.split('.')[0] for ref in parser.register_references if ref)
+            references = frozenset(parser.source_references(resolved['transform']))
             bridge.assembler.required = bridge.assembler.required | read | references
             bridge.assembler.context = bridge.assembler.context | (references - read)
         while len(bridge.chains) > self.config.chain_cache_size:
