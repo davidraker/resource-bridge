@@ -41,6 +41,9 @@ class FakeVolttron:
                                            'codec': {'encoding': 'protobuf', 'proto': 'solarmodule.SolarControlProfile'}}}
         self.driver_errors = {}
         self.last_values = {}              # what the driver's last RPC reports, by point topic
+        self.last_error = None             # raised by the driver's last RPC when set
+        self.chains = {('fake_pv', 'fake_mirror'): CHAIN, ('fake_mirror', 'fake_pv'): REVERSE,
+                       ('fake_pv', 'openfmb.solar.reading'): TO_PROFILE, ('openfmb.solar.control', 'fake_pv'): FROM_PROFILE}
 
     def rpc_call(self, peer, method, *args, **kwargs):
         self.calls.append((peer, method, args, kwargs))
@@ -54,13 +57,18 @@ class FakeVolttron:
             reply.get.return_value = resource
         elif method == 'transform_chain':
             src, dst, fields = args
-            chain = {('fake_pv', 'fake_mirror'): CHAIN, ('fake_mirror', 'fake_pv'): REVERSE,
-                     ('fake_pv', 'openfmb.solar.reading'): TO_PROFILE, ('openfmb.solar.control', 'fake_pv'): FROM_PROFILE}[(src, dst)]
+            chain = self.chains[(src, dst)]
             reply.get.return_value = {'transform': chain, 'path': [src, dst], 'retention': 0.5}
         elif method == 'set_multiple_points':
             reply.get.return_value = dict(self.driver_errors)
         elif method == 'last':
-            reply.get.return_value = {k: v for k, v in self.last_values.items() if k in args[0]}
+            if self.last_error is not None:
+                reply.get.side_effect = self.last_error
+            elif isinstance(args[0], str):         # a device topic: every point beneath it, keyed as the driver does
+                prefix = args[0].removeprefix('devices/') + '/'
+                reply.get.return_value = {k: v for k, v in self.last_values.items() if k.startswith(prefix)}
+            else:
+                reply.get.return_value = {k: v for k, v in self.last_values.items() if k in args[0]}
         else:
             reply.get.return_value = None
         return reply
@@ -459,3 +467,76 @@ def test_merge_delivery_from_a_device_merges_every_point_seen(world):
     assert bridge.assembler.required >= {'W', 'Hz'}, 'every point seen from the device is merged into later messages'
     report = [m for t, m in fake.published if t.startswith('resource_bridge/')][-1]
     assert report['assembly']['fresh'] == ['Hz'] and 'W' in report['assembly']['merged']
+
+
+# ---- seeding from the driver ------------------------------------------------------------------------------------------
+# W scaled by a SunSpec scale factor the device publishes once, at configuration (Data Source poll_once).
+SCALED = [{'#': 'transform(device_values())', 'M_W': "transform[W](scale_reg_pow_10('/W_SF'))", 'M_Hz': 'transform[Hz]()'}]
+NOW = '2026-12-08T12:00:00+00:00'
+
+
+def _scaled_device(fake):
+    fake.chains[('fake_pv', 'fake_mirror')] = SCALED
+    fake.last_values = {'site1/pv/W_SF': {'value': -1, 'updated': NOW, 'data_source': 'poll_once'},
+                        'site1/pv/Hz': {'value': 60, 'updated': NOW, 'data_source': 'short_poll'}}
+
+
+def test_a_merge_bridge_is_seeded_with_what_was_published_before_it_started(world):
+    a, fake = world
+    _scaled_device(fake)
+    configure(a, delivery={'kind': 'merge'})
+    bridge = a.bridges['pv_to_mirror']
+    seeds = [c for c in fake.calls if c[1] == 'last']
+    assert seeds == [('platform.driver', 'last', ('devices/site1/pv',), {'data_source': True})]
+    assert bridge.assembler.required >= {'W_SF', 'Hz'} and bridge.assembler._persistent == {'W_SF'}
+    publish = fake.subscriptions['devices/site1/pv/multi']
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4321}, {}])
+    assert writes(fake)[-1] == ('devices/site1/mirror', {'M_W': 432.1, 'M_Hz': 60})
+
+
+def test_the_chain_s_registers_are_required_and_context(world):
+    a, fake = world
+    fake.chains[('fake_pv', 'fake_mirror')] = SCALED
+    configure(a, delivery={'kind': 'complete'})
+    bridge = a.bridges['pv_to_mirror']
+    fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1}, {}])
+    assert bridge.assembler.required >= {'W', 'W_SF', 'Hz'} and bridge.assembler.context == {'W_SF'}
+
+
+def test_a_seed_that_failed_is_asked_again_once_the_back_off_has_passed(world, monkeypatch):
+    from icm.resources import resource as resource_module
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(resource_module, 'time', mock.Mock(monotonic=lambda: clock['now'], time=__import__('time').time))
+    a, fake = world
+    _scaled_device(fake)
+    fake.last_error = RuntimeError('platform.driver is not running yet')
+    configure(a, delivery={'kind': 'merge'})
+    publish = fake.subscriptions['devices/site1/pv/multi']
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4321}, {}])
+    assert writes(fake)[-1][1]['M_W'] == 4321                     # no scale factor yet: passed through unscaled
+    asked = len([c for c in fake.calls if c[1] == 'last'])
+    fake.last_error = None
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4322}, {}])
+    assert len([c for c in fake.calls if c[1] == 'last']) == asked   # still inside the back-off: not asked
+    clock['now'] += 1.0
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4323}, {}])   # asks, and is seeded
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4324}, {}])
+    assert writes(fake)[-1][1]['M_W'] == 432.4
+
+
+def test_a_point_filter_limits_the_seed(world):
+    a, fake = world
+    _scaled_device(fake)
+    configure(a, delivery={'kind': 'merge'}, points=['W', 'W_SF'])
+    assert a.bridges['pv_to_mirror'].assembler.known(every=True) == {'W_SF': -1}    # Hz is not a point of this bridge
+
+
+def test_no_seed_without_a_policy_from_a_bus_source_or_once_stopped(world):
+    a, fake = world
+    _scaled_device(fake)
+    configure(a)
+    assert a.bridges['pv_to_mirror'].seeder is None and not [c for c in fake.calls if c[1] == 'last']
+    configure(a, delivery={'kind': 'merge'})
+    bridge = a.bridges['pv_to_mirror']
+    a._stop_bridge(bridge)
+    assert bridge.seeder.assembler() is None                       # a stopped bridge's late seed finds nothing to seed
