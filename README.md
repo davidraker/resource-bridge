@@ -111,8 +111,7 @@ The fields the chain reads include the registers its expressions refer to, such 
 also asks the platform driver (`driver`) for the source device's last values when it starts, so points published
 before it listened are there: a `poll_once` scale factor or a `static` rating, which the device does not publish again.
 With `merge` or `trigger`, every point seeded joins the points the bridge merges, as every point seen does. Fields
-still missing later are asked for again, backing off from 1 s to 60 s. That needs a platform driver whose `last` takes
-`data_source`; with an older one the values are still seeded, but they can go stale under `stale_after`.
+still missing later are asked for again, backing off from 1 s to 60 s.
 
 ```json
 {"bridges": [{"name": "pv_to_sep2", "source": "site1/pv", "target": "site1/pv_sep2_server",
