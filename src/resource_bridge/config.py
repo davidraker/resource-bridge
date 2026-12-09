@@ -115,6 +115,10 @@ class ResourceBridgeConfig(BaseModel):
                                                   ' (its last RPC) for points whose last known value is older than this'
                                                   ' many seconds or unknown. Unset: rely on the target\'s publications'
                                                   ' and this agent\'s own writes only.')
+    target_refresh_interval: float = Field(default=60.0, ge=0,
+                                           description='A chain that reads target values (target() in a transform)'
+                                                       ' asks the driver for referenced points the target has not'
+                                                       ' reported, at most this often per target and format.')
 
     @model_validator(mode='after')
     def _unique_keys(self):

@@ -540,6 +540,86 @@ def test_no_seed_without_a_policy_from_a_bus_source_or_once_stopped(world):
     bridge = a.bridges['pv_to_mirror']
     a._stop_bridge(bridge)
     assert bridge.seeder.assembler() is None                       # a stopped bridge's late seed finds nothing to seed
+# ---- target(): a chain reading values of the device it writes to ----------------------------------------------------
+
+# fake_pv -> fake_mirror, where the mirror's M_Pct is the source's W as a percentage of the mirror's own rating, read
+# through the mirror's hub format (mirror.hub, nested), with the resource parameter wmax standing in.
+TARGET_CHAIN = [{'M_Pct': "transform[W](percent_of(target('mirror.hub', 'rating.WMax', 'wmax')))", 'M_WRtg': "transform[W]()"}]
+MIRROR_TO_HUB = [{'rating': {'WMax': 'transform[M_WRtg]()'}}]
+
+
+@pytest.fixture
+def target_world(world):
+    a, fake = world
+    plain = fake.rpc_call
+
+    def rpc_call(peer, method, *args, **kwargs):
+        if method == 'transform_chain' and tuple(args[:2]) in (('fake_pv', 'fake_mirror'), ('fake_mirror', 'mirror.hub')):
+            fake.calls.append((peer, method, args, kwargs))
+            reply = mock.Mock()
+            schema = TARGET_CHAIN if args[0] == 'fake_pv' else MIRROR_TO_HUB
+            reply.get.return_value = {'transform': schema, 'path': list(args[:2]), 'retention': 1.0}
+            return reply
+        return plain(peer, method, *args, **kwargs)
+    a.vip.rpc.call.side_effect = rpc_call
+    return a, fake
+
+
+def publish(fake, topic, values):
+    fake.subscriptions[topic]('pubsub', 'platform.driver', 'bus', topic, {}, [values, {}])
+
+
+def test_target_reads_the_target_devices_last_report_through_its_format(target_world):
+    a, fake = target_world
+    configure(a)
+    publish(fake, 'devices/site1/mirror/all', {'M_WRtg': 5000})
+    publish(fake, 'devices/site1/pv/all', {'W': 2500})
+    # M_WRtg feeds target('mirror.hub', 'rating.WMax'): it is read, so the chain's own M_WRtg output is refused.
+    assert writes(fake) == [('devices/site1/mirror', {'M_Pct': 50.0})]
+    publish(fake, 'devices/site1/mirror/all', {'M_WRtg': 10000})                  # the target's rating changes
+    publish(fake, 'devices/site1/pv/all', {'W': 2500})
+    assert writes(fake)[-1] == ('devices/site1/mirror', {'M_Pct': 25.0})
+    assert len([c for c in fake.calls if c[1] == 'transform_chain' and c[2][:2] == ('fake_mirror', 'mirror.hub')]) == 1
+
+
+def test_target_asks_the_driver_for_an_unreported_point_then_falls_back_to_the_parameter(target_world):
+    a, fake = target_world
+    fake.last_values = {'devices/site1/mirror/M_WRtg': {'value': 4000, 'updated': '2026-12-02T12:00:00+00:00'}}
+    configure(a)
+    publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert [c[2][0] for c in fake.calls if c[1] == 'last'] == [['devices/site1/mirror/M_WRtg']]
+    assert writes(fake) == [('devices/site1/mirror', {'M_Pct': 25.0})]
+
+
+def test_target_without_a_value_or_parameter_drops_the_field(target_world):
+    a, fake = target_world
+    configure(a)
+    publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert writes(fake) == []                     # M_Pct has no reference; M_WRtg is refused because it is read
+    fake.resources[('site1', 'mirror')] = {**TARGET, 'parameters': {'wmax': 2000}}
+    configure(a)
+    publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert writes(fake) == [('devices/site1/mirror', {'M_Pct': 50.0})]
+
+
+def test_a_device_source_brings_its_parameters_to_the_chain(world):
+    """A chain from a device binds the device's resource parameters (param()), as it binds the target's."""
+    a, fake = world
+    fake.resources[('site1', 'pv')] = {**SOURCE, 'parameters': {'nominal_frequency': 50}}
+    seen = []
+    real = agent_module.TransformParser
+
+    class Recording(real):
+        def __init__(self, context=None):
+            seen.append(dict(context or {}))
+            super().__init__(context=context)
+    with mock.patch.object(agent_module, 'TransformParser', Recording):
+        configure(a)
+        publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert a.bridges['pv_to_mirror'].source.parameters == {'nominal_frequency': 50}
+    assert any(ctx.get('nominal_frequency') == 50 for ctx in seen)
+
+
 
 
 def test_a_later_stage_s_registers_are_required_as_the_device_points_they_come_from(world):

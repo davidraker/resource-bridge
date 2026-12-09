@@ -62,6 +62,7 @@ except PackageNotFoundError:
 from icm.resources.openfmb import bus as openfmb_bus
 from icm.resources.assembler import Assembler, Ticker
 from icm.resources.resource import ALL, MULTI, DriverSeeder, ResourceWriter, device_topic, message_values, same_value
+from icm.transforms import functions as transform_functions
 from icm.transforms.parser import TransformParser
 
 from .config import BridgeConfig, ResourceBridgeConfig, EndConfig
@@ -99,6 +100,15 @@ class Chain:
     transform: Any
     path: list[str]
     retention: float
+    # (format, path) pairs the chain reads from the target device with target(): provided at run time (_target_views).
+    targets: frozenset = frozenset()
+
+
+@dataclass
+class TargetView:
+    """How a target device's points read in another format, for the target() references of a bridge's chains."""
+    transform: Any                          # target device format -> the referenced format (None: the same format)
+    points: dict                            # referenced path -> the device points it is computed from
 
 
 @dataclass
@@ -153,6 +163,11 @@ class Bridge:
                 'chains': [list(c.path) for c in self.chains.values()]}
 
 
+def bridge_targets(bridge: Bridge) -> set:
+    """Every (format, path) the bridge's cached chains read from the target with target()."""
+    return set().union(*(c.targets for c in bridge.chains.values())) if bridge.chains else set()
+
+
 class ResourceBridgeAgent(Agent):
     """Mirrors device publications into other devices, or OpenFMB profiles on the bus, through the service's chains."""
     @Core.receiver('onstart')
@@ -172,6 +187,10 @@ class ResourceBridgeAgent(Agent):
         self._recent_writes: dict[str, dict[str, tuple[Any, float]]] = {}
         # One ResourceWriter per target device: what the device is known to hold, so only differences are written.
         self._writers: dict[str, ResourceWriter] = {}
+        # Target views by (target device, referenced format), and when each device's referenced points were last
+        # asked of the driver: a point the device does not implement is not asked for at every message.
+        self._target_views: dict[tuple[str, str], TargetView] = {}
+        self._target_refreshed: dict[tuple[str, str], float] = {}
         if config_path:
             self.vip.config.set_default('config', load_config(config_path))
         self.vip.config.subscribe(self.configure_main, ['NEW', 'UPDATE'], 'config')
@@ -201,6 +220,8 @@ class ResourceBridgeAgent(Agent):
         for writer in self._writers.values():
             writer.unsubscribe()
         self._writers.clear()               # the driver identity or stale_after may have changed; knowledge is rebuilt
+        self._target_views.clear()
+        self._target_refreshed.clear()
         self.config = new_config
         self._generation = getattr(self, '_generation', 0) + 1     # retries of an earlier configuration stop here
         self.writer = DeviceWriter(self._rpc, self.config.driver)
@@ -248,7 +269,9 @@ class ResourceBridgeAgent(Agent):
                 if device.endswith(f'/{suffix}'):
                     device = device[:-len(suffix) - 1]
                     break
-            return End(end, resolved['data_format'], [f'{device}/{ALL}', f'{device}/{MULTI}'], resolved.get('rpc_topic'))
+            # The resource's parameters too (a device's nominal_frequency, say): a chain from it binds them like a target's.
+            return End(end, resolved['data_format'], [f'{device}/{ALL}', f'{device}/{MULTI}'], resolved.get('rpc_topic'),
+                       None, dict(resolved.get('parameters') or {}))
         if not resolved.get('rpc_topic'):
             self._report_bad_status(f'Bridge {bridge}: {end.key} leads to a resource without an rpc_topic; it cannot be written.')
             return None
@@ -400,9 +423,18 @@ class ResourceBridgeAgent(Agent):
 
     def _deliver(self, bridge: Bridge, topic: str, values: dict, assembly: dict | None = None) -> WriteResult | None:
         """Run the chain on an assembled set of values and write or publish the result."""
+        read_points: set = set()
         try:
             chain = self._chain_for(bridge, values)
-            out = chain.transform.execute(values)
+            token = None
+            if chain.targets and not bridge.target.bus:
+                views, read_points = self._target_values(bridge, chain)
+                token = transform_functions.target_values.set(views)
+            try:
+                out = chain.transform.execute(values)
+            finally:
+                if token is not None:
+                    transform_functions.target_values.reset(token)
         except Exception as e:
             bridge.stats['transform_errors'] += 1
             bridge.stats['last_error'] = f'{type(e).__name__}: {e}'
@@ -412,6 +444,12 @@ class ResourceBridgeAgent(Agent):
             _log.warning(f'Bridge {bridge.key}: the chain produced {type(out).__name__}, not a mapping; nothing written.')
             return None
         out = {k: v for k, v in out.items() if v is not None}   # a point without a value is not a write
+        if read_points and read_points & set(out):
+            # A point the chain reads from the target (target()) is never also written by it: the write would feed
+            # the next message's conversion, and the two would chase each other.
+            refused = sorted(read_points & set(out))
+            _log.warning(f'Bridge {bridge.key}: not writing {refused}: the chain reads them from the target with target().')
+            out = {k: v for k, v in out.items() if k not in read_points}
         if bridge.target.bus:
             return self._publish(bridge, topic, chain, out, assembly)
         tracker = self._writer_for(bridge.target.key, bridge.target.rpc_topic, bridge.target.publication_topic)
@@ -452,6 +490,51 @@ class ResourceBridgeAgent(Agent):
         self.vip.pubsub.publish('pubsub', topic=f'{self.config.result_topic_prefix}/{bridge.key}',
                                 message={'source': source_topic, 'path': list(chain.path), 'retention': chain.retention, **body})
 
+    def _target_values(self, bridge: Bridge, chain: Chain) -> tuple[dict, set]:
+        """What the chain's target() references read: the target device's last known values (its publications, this
+        agent's writes, the driver's ``last`` RPC for referenced points not yet seen), seen through the service's chain
+        from the device's format to each referenced format. Returns the views by format and the device points read."""
+        target = bridge.target
+        tracker = self._writer_for(target.key, target.rpc_topic, target.publication_topic)
+        views, read_points = {}, set()
+        for fmt in sorted({f for f, _ in chain.targets}):
+            view = self._target_view(bridge, fmt)
+            needed = set().union(*(view.points.get(p, set()) for f, p in chain.targets if f == fmt))
+            read_points |= needed
+            missing = [p for p in needed if p not in tracker.observed]
+            key, now = (target.key, fmt), time.time()
+            if missing and now - self._target_refreshed.get(key, 0.0) >= self.config.target_refresh_interval:
+                self._target_refreshed[key] = now
+                tracker.refresh(missing)
+            device = {p: v for p, (v, _) in tracker.observed.items()}
+            if view.transform is None:
+                views[fmt] = device
+            else:
+                points = {p: device[p] for p in set().union(*view.points.values()) if p in device} if view.points else device
+                views[fmt] = view.transform.execute(points) if points else {}
+        return views, read_points
+
+    def _target_view(self, bridge: Bridge, fmt: str) -> TargetView:
+        """The chain from the target device's format to ``fmt`` and, per referenced path, the device points it reads."""
+        key = (bridge.target.key, fmt)
+        view = self._target_views.get(key)
+        if view is not None:
+            return view
+        if fmt == bridge.target.format:
+            refs = {p for f, p in bridge_targets(bridge) if f == fmt}
+            view = TargetView(None, {p: {p.split('.')[0]} for p in refs})
+        else:
+            resolved = self._rpc(self.config.presentation_service, 'transform_chain', bridge.target.format, fmt, None) or {}
+            schema = resolved.get('transform') or []
+            parser = TransformParser(context=dict(bridge.target.parameters))
+            points: dict[str, set] = {}
+            for mapping in parser.field_map(schema).mappings:
+                if mapping.source and mapping.target:
+                    points.setdefault('.'.join(map(str, mapping.target)), set()).add(str(mapping.source[0]))
+            view = TargetView(parser.build_transform_from_schema(schema) if schema else None, points)
+        self._target_views[key] = view
+        return view
+
     def _chain_for(self, bridge: Bridge, values: dict) -> Chain:
         """The chain for this shape of message (its fields), from the service; one per distinct field set is kept."""
         fields = leaf_fields(values)
@@ -462,7 +545,8 @@ class ResourceBridgeAgent(Agent):
         resolved = self._rpc(self.config.presentation_service, 'transform_chain', bridge.source.format, bridge.target.format, fields) or {}
         parser = TransformParser(context={**bridge.source.parameters, **bridge.target.parameters})
         chain = Chain(parser.build_transform_from_schema(resolved.get('transform') or []),
-                      list(resolved.get('path') or [bridge.source.format, bridge.target.format]), float(resolved.get('retention', 1.0)))
+                      list(resolved.get('path') or [bridge.source.format, bridge.target.format]), float(resolved.get('retention', 1.0)),
+                      frozenset(parser.target_references))
         bridge.chains[key] = chain
         if bridge.assembler is not None and resolved.get('transform'):
             # The fields the chain reads are what a complete/merge/trigger policy waits for or fills in, and so are the

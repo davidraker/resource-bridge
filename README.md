@@ -46,6 +46,7 @@ The presentation service only answers mapping and transformation questions (`res
     "driver": "platform.driver",
     "echo_window": 5.0,
     "stale_after": null,
+    "target_refresh_interval": 60.0,
     "bridges": [
         {"name": "pv_to_utility", "source": "site1/pv_inverter", "target": ["site1", "pv_sep2_server"]},
         {"name": "utility_to_pv", "source": "site1/pv_sep2_server", "target": "site1/pv_inverter",
@@ -78,6 +79,19 @@ from the foreign bus, and any OpenFMB-aware agent can publish or consume them.
 point whose last known value is older than that, or unknown, before deciding whether to write it;
 unset, the agent relies on the target's publications and its own writes. The tracking is done by
 `icm.resources.resource.ResourceWriter`, one per target device.
+
+A chain may read values of its target with `target()` (`icm.transforms`): SunSpec 705's VRef is a percentage of
+the inverter's own nominal voltage, `target('sunspec', '702.VNom|702.VNomRtg', 'vnom')`. Before running such a
+chain the agent gives it what the target device last reported, seen through the service's chain from the target's
+device format to the format named (fetched once per target and format). Referenced points the target has not
+reported are asked of the driver's `last` RPC, at most every `target_refresh_interval` seconds (60 by default). A
+point a chain reads this way is never also written by it. Without a reported value the target resource's parameter
+named in `target()` stands in; with neither, the field is not written.
+
+A chain is compiled with the `parameters` of both ends' resources, the target's taking precedence where both name
+the same key: `param('mrid')` for an OpenFMB header, `param('nominal_frequency')` for the frequency conversions at
+the IEC 61850 hub. Parameters are bound when a chain is first built, so after changing a resource's parameters
+restart the agent (or update its configuration) to rebuild its chains.
 
 Served devices (a server the platform runs) must be declared with their own device format,
 generated with the discovery tools' `--served` flag, so the write edges into their inputs exist.
