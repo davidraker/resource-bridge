@@ -3,7 +3,7 @@ requires = ["poetry-core>=2.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 [project]
-name = "icm-resource-bridge"
+name = "interop-cm-resource-bridge"
 version = "1.0.0"
 description = "The VOLTTRON Resource Bridge Agent bridges one device into another across protocols."
 authors = [{name = "The VOLTTRON Development Team", email = "volttron@pnnl.gov"}]
@@ -20,12 +20,12 @@ classifiers = [
 dependencies = [
     "volttron-core>=2.0.0rc30",
     "pydantic>=2.0,<3.0",
-    "icm-lib-transforms>=1.0.0",
-    "icm-lib-resources[volttron]>=1.0.0",
+    "interop-cm-lib-transforms>=1.0.0",
+    "interop-cm-lib-resources[volttron]>=1.0.0",
 ]
 
 [project.scripts]
-icm-resource-bridge = "resource_bridge.agent:main"
+interop-cm-resource-bridge = "resource_bridge.agent:main"
 
 [project.urls]
 Repository = "https://github.com/interoperability-control-modules/resource-bridge"
