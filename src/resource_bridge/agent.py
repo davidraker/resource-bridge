@@ -46,7 +46,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from importlib.metadata import distribution, PackageNotFoundError
+from importlib.metadata import distribution, PackageNotFoundError, version as distribution_version
 try:
     distribution('volttron-core')
     from volttron.client import Agent
@@ -70,7 +70,10 @@ from .config import BridgeConfig, ResourceBridgeConfig, EndConfig
 from .writer import DeviceWriter, WriteResult
 
 _log = logging.getLogger(__name__)
-__version__ = '2.0.0rc0'
+try:
+    __version__ = distribution_version('interop-cm-resource-bridge')     # what the platform lists for the agent
+except PackageNotFoundError:                                              # a source tree that was never installed
+    __version__ = '0+unknown'
 
 DEFAULT_IDENTITY = 'platform.resource_bridge'
 

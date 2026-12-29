@@ -702,3 +702,8 @@ def test_a_later_stage_s_registers_are_required_as_the_device_points_they_come_f
     fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1}, {}])
     assert {'W', 'VNom'} <= bridge.assembler.required and bridge.assembler.context == {'VNom'}
     assert not {'702', 'DECP'} & bridge.assembler.required
+
+
+def test_the_agent_reports_the_installed_distribution_version():
+    from importlib.metadata import version
+    assert agent_module.__version__ == version('interop-cm-resource-bridge')

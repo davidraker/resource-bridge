@@ -21,7 +21,7 @@ dependencies = [
     "volttron-core>=2.0.0rc30",
     "pydantic>=2.0,<3.0",
     "interop-cm-lib-transforms>=1.0.0",
-    "interop-cm-lib-resources[volttron]>=1.0.0",
+    "interop-cm-lib-resources[volttron]>=1.1.0",
 ]
 
 [project.scripts]
