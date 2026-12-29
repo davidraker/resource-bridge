@@ -2,6 +2,8 @@
 service, subscribe to the source's publications and write the chain's output through the driver."""
 from unittest import mock
 
+import time
+
 import pytest
 
 from resource_bridge import agent as agent_module
@@ -41,6 +43,9 @@ class FakeVolttron:
                                            'codec': {'encoding': 'protobuf', 'proto': 'solarmodule.SolarControlProfile'}}}
         self.driver_errors = {}
         self.last_values = {}              # what the driver's last RPC reports, by point topic
+        self.last_error = None             # raised by the driver's last RPC when set
+        self.chains = {('fake_pv', 'fake_mirror'): CHAIN, ('fake_mirror', 'fake_pv'): REVERSE,
+                       ('fake_pv', 'openfmb.solar.reading'): TO_PROFILE, ('openfmb.solar.control', 'fake_pv'): FROM_PROFILE}
 
     def rpc_call(self, peer, method, *args, **kwargs):
         self.calls.append((peer, method, args, kwargs))
@@ -54,13 +59,18 @@ class FakeVolttron:
             reply.get.return_value = resource
         elif method == 'transform_chain':
             src, dst, fields = args
-            chain = {('fake_pv', 'fake_mirror'): CHAIN, ('fake_mirror', 'fake_pv'): REVERSE,
-                     ('fake_pv', 'openfmb.solar.reading'): TO_PROFILE, ('openfmb.solar.control', 'fake_pv'): FROM_PROFILE}[(src, dst)]
+            chain = self.chains[(src, dst)]
             reply.get.return_value = {'transform': chain, 'path': [src, dst], 'retention': 0.5}
         elif method == 'set_multiple_points':
             reply.get.return_value = dict(self.driver_errors)
         elif method == 'last':
-            reply.get.return_value = {k: v for k, v in self.last_values.items() if k in args[0]}
+            if self.last_error is not None:
+                reply.get.side_effect = self.last_error
+            elif isinstance(args[0], str):         # a device topic: every point beneath it, keyed as the driver does
+                prefix = args[0].removeprefix('devices/') + '/'
+                reply.get.return_value = {k: v for k, v in self.last_values.items() if k.startswith(prefix)}
+            else:
+                reply.get.return_value = {k: v for k, v in self.last_values.items() if k in args[0]}
         else:
             reply.get.return_value = None
         return reply
@@ -200,6 +210,58 @@ def test_ends_that_cannot_be_bridged_are_reported(world):
     assert a.vip.health.set_status.call_args_list[0].args[0] == 'BAD'
     with pytest.raises(ValueError):
         a.relay_message('off', [{'W': 1}, {}])
+
+
+def _slow_writes(fake, seconds):
+    """Make the driver's set_multiple_points take ``seconds`` and record when each write started and ended."""
+    import gevent
+    spans, rpc_call = [], fake.rpc_call
+
+    def slow(peer, method, *args, **kwargs):
+        reply = rpc_call(peer, method, *args, **kwargs)
+        if method == 'set_multiple_points':
+            answer = reply.get.return_value
+
+            def get(*_, **__):
+                start = time.monotonic()
+                gevent.sleep(seconds)
+                spans.append((start, time.monotonic(), dict(args[1])))
+                return answer
+            reply.get.side_effect = get
+        return reply
+    fake.rpc_call = slow
+    return spans
+
+
+def test_relay_message_waits_for_a_relay_under_way(world):
+    gevent = pytest.importorskip('gevent')
+    a, fake = world
+    configure(a)
+    a.vip.rpc.call.side_effect = lambda *args, **kwargs: fake.rpc_call(*args, **kwargs)
+    spans = _slow_writes(fake, 0.2)
+    bridge = a.bridges['pv_to_mirror']
+    source = gevent.spawn(a._relay_in_order, bridge, 'devices/site1/pv/multi', [{'W': 1000}, {}], {})
+    gevent.sleep(0.05)                                   # the source's relay is now waiting on its write
+    manual = gevent.spawn(a.relay_message, 'pv_to_mirror', [{'W': 2000}, {}])
+    gevent.joinall([source, manual], raise_error=True)
+    assert [span[2]['M_W'] for span in spans] == [2000, 4000]
+    assert spans[0][1] <= spans[1][0], 'the manual write started only after the source write had finished'
+
+
+def test_relay_message_refuses_a_bridge_stopped_while_it_waited(world):
+    gevent = pytest.importorskip('gevent')
+    a, fake = world
+    configure(a)
+    a.vip.rpc.call.side_effect = lambda *args, **kwargs: fake.rpc_call(*args, **kwargs)
+    _slow_writes(fake, 0.2)
+    bridge = a.bridges['pv_to_mirror']
+    source = gevent.spawn(a._relay_in_order, bridge, 'devices/site1/pv/multi', [{'W': 1000}, {}], {})
+    gevent.sleep(0.05)
+    manual = gevent.spawn(a.relay_message, 'pv_to_mirror', [{'W': 2000}, {}])
+    gevent.sleep(0.05)                                   # the manual message is waiting for the lock
+    a.configure_main(None, 'UPDATE', {'bridges': []})
+    gevent.joinall([source, manual])
+    assert isinstance(manual.exception, ValueError) and 'stopped' in str(manual.exception)
 
 
 def test_reconfiguration_replaces_bridges(world):
@@ -392,20 +454,34 @@ def test_complete_delivery_waits_for_the_fields_the_chain_reads(world):
     assert report['assembly']['reason'] == 'complete' and report['assembly']['fresh'] == ['Hz'] and report['assembly']['merged'] == ['W']
 
 
-def test_interval_delivery_runs_a_ticker_and_stops_with_the_bridge(world):
+def test_interval_delivery_runs_on_the_clock_and_stops_with_the_bridge(world):
     gevent = pytest.importorskip('gevent')
     a, fake = world
     configure(a, delivery={'kind': 'interval', 'interval': 0.2})
     bridge = a.bridges['pv_to_mirror']
-    assert bridge.ticker is not None
+    assert bridge.delivery.armed
     fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1000}, {}])
     before = len(writes(fake))
     gevent.sleep(0.5)
     assert len(writes(fake)) > before                    # written on the clock, not on arrival
     a.configure_main(None, 'UPDATE', {'bridges': []})
-    assert bridge.ticker is None and bridge.stopped
+    assert not bridge.delivery.armed and bridge.stopped
     n = len(writes(fake)); gevent.sleep(0.3)
     assert len(writes(fake)) == n
+
+
+def test_every_complete_window_is_written_at_its_own_max_wait(world):
+    gevent = pytest.importorskip('gevent')
+    a, fake = world
+    configure(a, delivery={'kind': 'complete', 'max_wait': 0.1})
+    publish = fake.subscriptions['devices/site1/pv/multi']
+    for window in range(4):
+        publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1000 + window}, {}])
+        gevent.sleep(0.25)
+    reports = [m for t, m in fake.published if t.startswith('resource_bridge/')]
+    # The first arrival learns the chain's fields (nothing was required before it), so it is complete; Hz never
+    # arrives, so every window after it ends by its own max_wait.
+    assert [r['assembly']['reason'] for r in reports] == ['complete'] + ['max_wait'] * 3
 
 
 def test_delivery_policy_is_validated_in_configuration():
@@ -459,3 +535,170 @@ def test_merge_delivery_from_a_device_merges_every_point_seen(world):
     assert bridge.assembler.required >= {'W', 'Hz'}, 'every point seen from the device is merged into later messages'
     report = [m for t, m in fake.published if t.startswith('resource_bridge/')][-1]
     assert report['assembly']['fresh'] == ['Hz'] and 'W' in report['assembly']['merged']
+
+
+# ---- seeding from the driver ------------------------------------------------------------------------------------------
+# W scaled by a SunSpec scale factor the device publishes once, at configuration (Data Source poll_once).
+SCALED = [{'#': 'transform(device_values())', 'M_W': "transform[W](scale_reg_pow_10('/W_SF'))", 'M_Hz': 'transform[Hz]()'}]
+NOW = '2026-12-08T12:00:00+00:00'
+
+
+def _scaled_device(fake):
+    fake.chains[('fake_pv', 'fake_mirror')] = SCALED
+    fake.last_values = {'site1/pv/W_SF': {'value': -1, 'updated': NOW, 'data_source': 'poll_once'},
+                        'site1/pv/Hz': {'value': 60, 'updated': NOW, 'data_source': 'short_poll'}}
+
+
+def test_a_merge_bridge_is_seeded_with_what_was_published_before_it_started(world):
+    a, fake = world
+    _scaled_device(fake)
+    configure(a, delivery={'kind': 'merge'})
+    bridge = a.bridges['pv_to_mirror']
+    seeds = [c for c in fake.calls if c[1] == 'last']
+    assert seeds == [('platform.driver', 'last', ('devices/site1/pv',), {'data_source': True})]
+    assert bridge.assembler.required >= {'W_SF', 'Hz'} and bridge.assembler._persistent == {'W_SF'}
+    publish = fake.subscriptions['devices/site1/pv/multi']
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4321}, {}])
+    assert writes(fake)[-1] == ('devices/site1/mirror', {'M_W': 432.1, 'M_Hz': 60})
+
+
+def test_the_chain_s_registers_are_required_and_context(world):
+    a, fake = world
+    fake.chains[('fake_pv', 'fake_mirror')] = SCALED
+    configure(a, delivery={'kind': 'complete'})
+    bridge = a.bridges['pv_to_mirror']
+    fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1}, {}])
+    assert bridge.assembler.required >= {'W', 'W_SF', 'Hz'} and bridge.assembler.context == {'W_SF'}
+
+
+def test_a_seed_that_failed_is_asked_again_once_the_back_off_has_passed(world, monkeypatch):
+    from icm.resources import resource as resource_module
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(resource_module, 'time', mock.Mock(monotonic=lambda: clock['now'], time=__import__('time').time))
+    a, fake = world
+    _scaled_device(fake)
+    fake.last_error = RuntimeError('platform.driver is not running yet')
+    configure(a, delivery={'kind': 'merge'})
+    publish = fake.subscriptions['devices/site1/pv/multi']
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4321}, {}])
+    assert writes(fake)[-1][1]['M_W'] == 4321                     # no scale factor yet: passed through unscaled
+    asked = len([c for c in fake.calls if c[1] == 'last'])
+    fake.last_error = None
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4322}, {}])
+    assert len([c for c in fake.calls if c[1] == 'last']) == asked   # still inside the back-off: not asked
+    clock['now'] += 1.0
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4323}, {}])   # asks, and is seeded
+    publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 4324}, {}])
+    assert writes(fake)[-1][1]['M_W'] == 432.4
+
+
+def test_a_point_filter_limits_the_seed(world):
+    a, fake = world
+    _scaled_device(fake)
+    configure(a, delivery={'kind': 'merge'}, points=['W', 'W_SF'])
+    assert a.bridges['pv_to_mirror'].assembler.known(every=True) == {'W_SF': -1}    # Hz is not a point of this bridge
+
+
+def test_no_seed_without_a_policy_from_a_bus_source_or_once_stopped(world):
+    a, fake = world
+    _scaled_device(fake)
+    configure(a)
+    assert a.bridges['pv_to_mirror'].seeder is None and not [c for c in fake.calls if c[1] == 'last']
+    configure(a, delivery={'kind': 'merge'})
+    bridge = a.bridges['pv_to_mirror']
+    a._stop_bridge(bridge)
+    assert bridge.seeder.assembler() is None                       # a stopped bridge's late seed finds nothing to seed
+# ---- target(): a chain reading values of the device it writes to ----------------------------------------------------
+
+# fake_pv -> fake_mirror, where the mirror's M_Pct is the source's W as a percentage of the mirror's own rating, read
+# through the mirror's hub format (mirror.hub, nested), with the resource parameter wmax standing in.
+TARGET_CHAIN = [{'M_Pct': "transform[W](percent_of(target('mirror.hub', 'rating.WMax', 'wmax')))", 'M_WRtg': "transform[W]()"}]
+MIRROR_TO_HUB = [{'rating': {'WMax': 'transform[M_WRtg]()'}}]
+
+
+@pytest.fixture
+def target_world(world):
+    a, fake = world
+    plain = fake.rpc_call
+
+    def rpc_call(peer, method, *args, **kwargs):
+        if method == 'transform_chain' and tuple(args[:2]) in (('fake_pv', 'fake_mirror'), ('fake_mirror', 'mirror.hub')):
+            fake.calls.append((peer, method, args, kwargs))
+            reply = mock.Mock()
+            schema = TARGET_CHAIN if args[0] == 'fake_pv' else MIRROR_TO_HUB
+            reply.get.return_value = {'transform': schema, 'path': list(args[:2]), 'retention': 1.0}
+            return reply
+        return plain(peer, method, *args, **kwargs)
+    a.vip.rpc.call.side_effect = rpc_call
+    return a, fake
+
+
+def publish(fake, topic, values):
+    fake.subscriptions[topic]('pubsub', 'platform.driver', 'bus', topic, {}, [values, {}])
+
+
+def test_target_reads_the_target_devices_last_report_through_its_format(target_world):
+    a, fake = target_world
+    configure(a)
+    publish(fake, 'devices/site1/mirror/all', {'M_WRtg': 5000})
+    publish(fake, 'devices/site1/pv/all', {'W': 2500})
+    # M_WRtg feeds target('mirror.hub', 'rating.WMax'): it is read, so the chain's own M_WRtg output is refused.
+    assert writes(fake) == [('devices/site1/mirror', {'M_Pct': 50.0})]
+    publish(fake, 'devices/site1/mirror/all', {'M_WRtg': 10000})                  # the target's rating changes
+    publish(fake, 'devices/site1/pv/all', {'W': 2500})
+    assert writes(fake)[-1] == ('devices/site1/mirror', {'M_Pct': 25.0})
+    assert len([c for c in fake.calls if c[1] == 'transform_chain' and c[2][:2] == ('fake_mirror', 'mirror.hub')]) == 1
+
+
+def test_target_asks_the_driver_for_an_unreported_point_then_falls_back_to_the_parameter(target_world):
+    a, fake = target_world
+    fake.last_values = {'devices/site1/mirror/M_WRtg': {'value': 4000, 'updated': '2026-12-02T12:00:00+00:00'}}
+    configure(a)
+    publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert [c[2][0] for c in fake.calls if c[1] == 'last'] == [['devices/site1/mirror/M_WRtg']]
+    assert writes(fake) == [('devices/site1/mirror', {'M_Pct': 25.0})]
+
+
+def test_target_without_a_value_or_parameter_drops_the_field(target_world):
+    a, fake = target_world
+    configure(a)
+    publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert writes(fake) == []                     # M_Pct has no reference; M_WRtg is refused because it is read
+    fake.resources[('site1', 'mirror')] = {**TARGET, 'parameters': {'wmax': 2000}}
+    configure(a)
+    publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert writes(fake) == [('devices/site1/mirror', {'M_Pct': 50.0})]
+
+
+def test_a_device_source_brings_its_parameters_to_the_chain(world):
+    """A chain from a device binds the device's resource parameters (param()), as it binds the target's."""
+    a, fake = world
+    fake.resources[('site1', 'pv')] = {**SOURCE, 'parameters': {'nominal_frequency': 50}}
+    seen = []
+    real = agent_module.TransformParser
+
+    class Recording(real):
+        def __init__(self, context=None):
+            seen.append(dict(context or {}))
+            super().__init__(context=context)
+    with mock.patch.object(agent_module, 'TransformParser', Recording):
+        configure(a)
+        publish(fake, 'devices/site1/pv/all', {'W': 1000})
+    assert a.bridges['pv_to_mirror'].source.parameters == {'nominal_frequency': 50}
+    assert any(ctx.get('nominal_frequency') == 50 for ctx in seen)
+
+
+
+
+def test_a_later_stage_s_registers_are_required_as_the_device_points_they_come_from(world):
+    """A register a later stage reads ('/702.VNom' in a SunSpec stage) is required as the device point that feeds it,
+    and one no stage produces ('/DECP.HzNom') is not required at all, so the driver is never asked for it."""
+    a, fake = world
+    fake.chains[('fake_pv', 'fake_mirror')] = [
+        {'#': 'transform(device_values())', '701': {'W': 'transform[W]()'}, '702': {'VNom': 'transform[VNom]()'}},
+        {'M_W': "transform[701, W](scale_reg('/702.VNom'))", 'M_Hz': "transform[701, W](scale_reg('/DECP.HzNom'))"}]
+    configure(a, delivery={'kind': 'complete'})
+    bridge = a.bridges['pv_to_mirror']
+    fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1}, {}])
+    assert {'W', 'VNom'} <= bridge.assembler.required and bridge.assembler.context == {'VNom'}
+    assert not {'702', 'DECP'} & bridge.assembler.required

@@ -46,6 +46,7 @@ The presentation service only answers mapping and transformation questions (`res
     "driver": "platform.driver",
     "echo_window": 5.0,
     "stale_after": null,
+    "target_refresh_interval": 60.0,
     "bridges": [
         {"name": "pv_to_utility", "source": "site1/pv_inverter", "target": ["site1", "pv_sep2_server"]},
         {"name": "utility_to_pv", "source": "site1/pv_sep2_server", "target": "site1/pv_inverter",
@@ -79,6 +80,19 @@ point whose last known value is older than that, or unknown, before deciding whe
 unset, the agent relies on the target's publications and its own writes. The tracking is done by
 `icm.resources.resource.ResourceWriter`, one per target device.
 
+A chain may read values of its target with `target()` (`icm.transforms`): SunSpec 705's VRef is a percentage of
+the inverter's own nominal voltage, `target('sunspec', '702.VNom|702.VNomRtg', 'vnom')`. Before running such a
+chain the agent gives it what the target device last reported, seen through the service's chain from the target's
+device format to the format named (fetched once per target and format). Referenced points the target has not
+reported are asked of the driver's `last` RPC, at most every `target_refresh_interval` seconds (60 by default). A
+point a chain reads this way is never also written by it. Without a reported value the target resource's parameter
+named in `target()` stands in; with neither, the field is not written.
+
+A chain is compiled with the `parameters` of both ends' resources, the target's taking precedence where both name
+the same key: `param('mrid')` for an OpenFMB header, `param('nominal_frequency')` for the frequency conversions at
+the IEC 61850 hub. Parameters are bound when a chain is first built, so after changing a resource's parameters
+restart the agent (or update its configuration) to rebuild its chains.
+
 Served devices (a server the platform runs) must be declared with their own device format,
 generated with the discovery tools' `--served` flag, so the write edges into their inputs exist.
 
@@ -106,6 +120,13 @@ values) or `trigger` (when one of `fields` changes). The fields the chain reads 
 service returns. Each result report then carries an `assembly` record naming the fields that were fresh, merged or
 missing.
 
+The fields the chain reads include the registers its expressions refer to, such as a SunSpec scale factor in
+`scale_reg_pow_10('/701_Hz_SF')`. `complete` does not wait for those. With a policy and a device source, the bridge
+also asks the platform driver (`driver`) for the source device's last values when it starts, so points published
+before it listened are there: a `poll_once` scale factor or a `static` rating, which the device does not publish again.
+With `merge` or `trigger`, every point seeded joins the points the bridge merges, as every point seen does. Fields
+still missing later are asked for again, backing off from 1 s to 60 s.
+
 ```json
 {"bridges": [{"name": "pv_to_sep2", "source": "site1/pv", "target": "site1/pv_sep2_server",
               "delivery": {"kind": "complete", "max_wait": 5}}]}
@@ -115,7 +136,8 @@ missing.
 
 - `list_bridges()`: the configured bridges, their resolved ends and the chains used so far.
 - `relay_message(bridge, message, headers=None)`: push one message through a bridge as if its source
-  had published it.
+  had published it. It takes its turn like the source's own messages: a relay or timed emit under way
+  on that bridge finishes first.
 - `write(uai, message, as_format=None)`: write a protocol message (in `as_format`, or the format
   of the outermost alias in `uai`) to the device the UAI leads to. Returns the write result with the
   chain's path and retention.
