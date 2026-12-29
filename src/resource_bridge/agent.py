@@ -27,7 +27,7 @@ A *bridge* has a source and a target. A device end is a device behind the platfo
 (the ``devices/<device>/all`` polls and the ``/multi`` pushes a served device receives from its peer), written through
 ``set_multiple_points``. A bus end is a topic on VOLTTRON's own bus carrying messages in the end's alias format, an
 OpenFMB profile topic (``openfmb/<module>/<Profile>/<mRID>``) in practice: read from it, or published to it with the
-headers of ``interoperability.openfmb_bus``. The presentation service supplies the chain between the two formats,
+headers of ``icm.resources.openfmb.bus``. The presentation service supplies the chain between the two formats,
 scored on the fields each message carries; this agent owns the subscriptions, the writes and publishes, and the policy
 (change-only writes, echo suppression, ordered curve batches, per-point error reporting).
 
@@ -51,17 +51,18 @@ try:
     distribution('volttron-core')
     from volttron.client import Agent
     from volttron.client.messaging.health import STATUS_BAD, STATUS_GOOD
-    from volttron.client.vip.agent import RPC
+    from volttron.client.vip.agent import Core, RPC
     from volttron.utils import load_config, vip_main
 except PackageNotFoundError:
     # The monolithic platform (and der-control-fastlib's compatibility layer) provide the same names here.
     from volttron.platform.agent.utils import load_config, vip_main
     from volttron.platform.messaging.health import STATUS_BAD, STATUS_GOOD
-    from volttron.platform.vip.agent import Agent, RPC
+    from volttron.platform.vip.agent import Core, Agent, RPC
 
-from interoperability import openfmb_bus
-from interoperability.resource import ALL, MULTI, ResourceWriter, message_values, same_value
-from interoperability.transform_parser import TransformParser
+from icm.resources.openfmb import bus as openfmb_bus
+from icm.resources.assembler import Assembler, Ticker
+from icm.resources.resource import ALL, MULTI, ResourceWriter, message_values, same_value
+from icm.transforms.parser import TransformParser
 
 from .config import BridgeConfig, ResourceBridgeConfig, EndConfig
 from .writer import DeviceWriter, WriteResult
@@ -129,6 +130,8 @@ class Bridge:
     chains: 'OrderedDict[frozenset, Chain]' = field(default_factory=OrderedDict)
     callbacks: list = field(default_factory=list)
     stopped: bool = False       # set by _stop_bridge; a late message on a subscription not yet dropped is ignored
+    assembler: Any = None       # when the bridge has a delivery policy other than each: decides when arrivals become a message
+    ticker: Any = None          # runs the assembler's clock for complete(max_wait) and interval
     # Relays of one bridge run in order, one at a time, in their own greenlets: a slow write (a batch of DNP3 operates
     # can take minutes) must not hold the agent's subscription loop, which delivers every bridge's messages.
     lock: 'RLock' = field(default_factory=lambda: RLock())
@@ -151,6 +154,12 @@ class Bridge:
 
 class ResourceBridgeAgent(Agent):
     """Mirrors device publications into other devices, or OpenFMB profiles on the bus, through the service's chains."""
+    @Core.receiver('onstart')
+    def _start_heartbeat(self, sender, **kwargs):
+        # The platform's health service learns of an agent from its heartbeats; without them the status this agent
+        # sets never reaches the health listing (nor the configuration UI).
+        self.vip.heartbeat.start()
+
 
     def __init__(self, config_path: str | None = None, **kwargs):
         super().__init__(**kwargs)
@@ -192,6 +201,7 @@ class ResourceBridgeAgent(Agent):
             writer.unsubscribe()
         self._writers.clear()               # the driver identity or stale_after may have changed; knowledge is rebuilt
         self.config = new_config
+        self._generation = getattr(self, '_generation', 0) + 1     # retries of an earlier configuration stop here
         self.writer = DeviceWriter(self._rpc, self.config.driver)
         self._warn_shared_targets(self.config.bridges)
         for bridge_config in self.config.bridges:
@@ -217,7 +227,7 @@ class ResourceBridgeAgent(Agent):
         return self._rpc(self.config.presentation_service, 'resolve', list(uai), **kwargs) or {}
 
     def _resolve_end(self, bridge: str, end: EndConfig, role: str) -> End | None:
-        resolved = self._resolve(end.uai)
+        resolved = end.definition.as_resolved() if end.definition is not None else self._resolve(end.uai)
         if not resolved:
             self._report_bad_status(f'Bridge {bridge}: {end.key} leads to no resource the presentation service knows.')
             return None
@@ -230,9 +240,13 @@ class ResourceBridgeAgent(Agent):
             if not resolved.get('publication_topic'):
                 self._report_bad_status(f'Bridge {bridge}: {end.key} leads to a resource without a publication_topic; nothing to bridge.')
                 return None
+            # The device's base topic: the publication topic less its /all or /multi suffix (a device publishes on one
+            # of the two, as its entry says). Both are subscribed to, so a change of publish mode needs no rewiring.
             device = resolved['publication_topic'].rstrip('/')
-            if device.endswith(f'/{ALL}'):
-                device = device[:-len(ALL) - 1]
+            for suffix in (ALL, MULTI):
+                if device.endswith(f'/{suffix}'):
+                    device = device[:-len(suffix) - 1]
+                    break
             return End(end, resolved['data_format'], [f'{device}/{ALL}', f'{device}/{MULTI}'], resolved.get('rpc_topic'))
         if not resolved.get('rpc_topic'):
             self._report_bad_status(f'Bridge {bridge}: {end.key} leads to a resource without an rpc_topic; it cannot be written.')
@@ -254,16 +268,39 @@ class ResourceBridgeAgent(Agent):
             self._writers[device] = writer
         return writer
 
-    def _start_bridge(self, config: BridgeConfig) -> Bridge | None:
+    #: Seconds between attempts to build a bridge whose ends did not resolve: the presentation service comes up
+    #: beside this agent at platform start and may answer only later, or not know a resource until it has its config.
+    RETRY_DELAYS = (5, 10, 20, 40, 60)
+
+    def _start_bridge(self, config: BridgeConfig, attempt: int = 0) -> Bridge | None:
+        generation = getattr(self, '_generation', 0)
         try:
             source = self._resolve_end(config.key, config.source, 'source')
             target = self._resolve_end(config.key, config.target, 'target') if source else None
-        except Exception as e:
-            self._report_bad_status(f'Bridge {config.key}: unable to resolve its ends through {self.config.presentation_service}: {e!r}')
-            return None
+        except BaseException as e:      # gevent's Timeout is not an Exception; an unanswered RPC must not kill the greenlet
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
+            source = target = None
+            reason = f'unable to resolve its ends through {self.config.presentation_service}: {e!r}'
+        else:
+            reason = 'its ends did not resolve' if source is None or target is None else None
         if source is None or target is None:
+            delay = self.RETRY_DELAYS[min(attempt, len(self.RETRY_DELAYS) - 1)]
+            level = _log.warning if attempt == 0 or attempt % 5 == 0 else _log.debug
+            level(f'Bridge {config.key}: {reason}; trying again in {delay} s (attempt {attempt + 1}).')
+            if attempt == 0:
+                self._report_bad_status(f'Bridge {config.key}: {reason}; retrying.')
+
+            def retry():
+                if getattr(self, '_generation', 0) == generation and config.key not in self.bridges:
+                    self._start_bridge(config, attempt + 1)
+            self.core.spawn_later(delay, retry)
             return None
         bridge = Bridge(config, source, target)
+        if config.delivery is not None and config.delivery.kind != 'each':
+            bridge.assembler = Assembler(config.delivery, config.points or ())
+            if config.delivery.kind == 'interval':
+                self._arm_ticker(bridge)
         if not target.bus:
             self._writer_for(target.key, target.rpc_topic, target.publication_topic)   # start learning what it holds
         for topic in source.topics:
@@ -275,10 +312,28 @@ class ResourceBridgeAgent(Agent):
         self.bridges[bridge.key] = bridge
         _log.info(f'Bridge {bridge.key}: {source.topics[0]} ({source.format}) -> '
                   f'{target.topics[0] if target.bus else target.rpc_topic} ({target.format}).')
+        if getattr(self.core, 'connected', False) and all(b.key in self.bridges for b in self.config.bridges if b.enabled):
+            self.vip.health.set_status(STATUS_GOOD, f'{len(self.bridges)} bridge(s) running.')
         return bridge
+
+    def _arm_ticker(self, bridge: Bridge) -> None:
+        """Run the assembler's clock when its policy needs one (complete with max_wait, interval): a due emit is relayed
+        like an arrival, under the bridge's lock."""
+        if bridge.assembler is None or bridge.ticker is not None or bridge.assembler.next_due() is None:
+            return
+
+        def on_due(emit):
+            with bridge.lock:
+                if not bridge.stopped:
+                    self._deliver(bridge, bridge.source.topics[0], emit.values, emit.as_header())
+        bridge.ticker = Ticker(bridge.assembler, on_due)
+        bridge.ticker.start()
 
     def _stop_bridge(self, bridge: Bridge):
         bridge.stopped = True               # from here on its handlers ignore messages, whatever the unsubscribe does
+        if bridge.ticker is not None:
+            bridge.ticker.cancel()
+            bridge.ticker = None
         for topic, handle in bridge.callbacks:
             try:
                 self.vip.pubsub.unsubscribe(peer='pubsub', prefix=topic, callback=handle)
@@ -309,6 +364,22 @@ class ResourceBridgeAgent(Agent):
             values = self._without_echoes(bridge.source.key, values)
         if not values:
             return None
+        assembly = None
+        if bridge.assembler is not None:
+            if not bridge.source.bus and bridge.assembler.policy.kind in ('merge', 'trigger'):
+                # A device's state is the whole of its points, and a device publishes what changed (a served
+                # outstation pushes one point per write). Merging over every point seen gives the chain the device,
+                # not the arrival: a stored curve reaches the hub whole, with the index the function names.
+                bridge.assembler.required = bridge.assembler.required | frozenset(values)
+            emit = bridge.assembler.offer(values)
+            self._arm_ticker(bridge)
+            if emit is None:
+                return None                                               # the policy is still waiting
+            values, assembly = emit.values, emit.as_header()
+        return self._deliver(bridge, topic, values, assembly)
+
+    def _deliver(self, bridge: Bridge, topic: str, values: dict, assembly: dict | None = None) -> WriteResult | None:
+        """Run the chain on an assembled set of values and write or publish the result."""
         try:
             chain = self._chain_for(bridge, values)
             out = chain.transform.execute(values)
@@ -322,7 +393,7 @@ class ResourceBridgeAgent(Agent):
             return None
         out = {k: v for k, v in out.items() if v is not None}   # a point without a value is not a write
         if bridge.target.bus:
-            return self._publish(bridge, topic, chain, out)
+            return self._publish(bridge, topic, chain, out, assembly)
         tracker = self._writer_for(bridge.target.key, bridge.target.rpc_topic, bridge.target.publication_topic)
         candidates = len(out)
         out = tracker.select(out, force=bridge.config.write_unchanged)
@@ -338,13 +409,13 @@ class ResourceBridgeAgent(Agent):
             bridge.stats['last_error'] = next(iter(result.errors.values()))
         tracker.record(result.written)
         self._remember(bridge.target.key, result.written)
-        self._report(bridge, topic, chain, {'target': bridge.target.rpc_topic, **result.as_dict()})
+        self._report(bridge, topic, chain, {'target': bridge.target.rpc_topic, **result.as_dict(), **({'assembly': assembly} if assembly else {})})
         if result.errors:
             _log.warning(f'Bridge {bridge.key}: {len(result.written)} written, {len(result.errors)} refused: '
                          f'{dict(list(result.errors.items())[:3])}')
         return result
 
-    def _publish(self, bridge: Bridge, topic: str, chain: Chain, out: dict) -> WriteResult:
+    def _publish(self, bridge: Bridge, topic: str, chain: Chain, out: dict, assembly: dict | None = None) -> WriteResult:
         """A bus target: the transformed message goes on the target's topic with the OpenFMB-on-bus headers."""
         if not out:
             return WriteResult()
@@ -354,7 +425,7 @@ class ResourceBridgeAgent(Agent):
         bridge.stats['publishes'] += 1
         bridge.stats['points_written'] += len(out)
         bridge.stats['last_write'] = time.time()
-        self._report(bridge, topic, chain, {'target': target_topic, 'published': True, **result.as_dict()})
+        self._report(bridge, topic, chain, {'target': target_topic, 'published': True, **result.as_dict(), **({'assembly': assembly} if assembly else {})})
         return result
 
     def _report(self, bridge: Bridge, source_topic: str, chain: Chain, body: dict):
@@ -373,6 +444,10 @@ class ResourceBridgeAgent(Agent):
         chain = Chain(parser.build_transform_from_schema(resolved.get('transform') or []),
                       list(resolved.get('path') or [bridge.source.format, bridge.target.format]), float(resolved.get('retention', 1.0)))
         bridge.chains[key] = chain
+        if bridge.assembler is not None and resolved.get('transform'):
+            # The fields the chain reads are what a complete/merge/trigger policy waits for or fills in.
+            sources = parser.field_map(resolved['transform']).sources()
+            bridge.assembler.required = bridge.assembler.required | frozenset(str(src[0]) for src in sources if src and str(src[0]) != '#')
         while len(bridge.chains) > self.config.chain_cache_size:
             bridge.chains.popitem(last=False)
         _log.info(f'Bridge {bridge.key}: {" -> ".join(chain.path)} retains {chain.retention:.0%} of {len(fields)} fields.')
@@ -401,6 +476,14 @@ class ResourceBridgeAgent(Agent):
             recent[point] = (value, now)
 
     # ---- RPC -----------------------------------------------------------------------------------------------------
+    @RPC.export
+    def local_definitions(self) -> list[dict]:
+        """The resources this agent declares on its bridge ends rather than resolving through the presentation service,
+        as configured: ``[{bridge, end, uai, definition}]``. A configuration UI that reads the store sees only the
+        service's resources; this is how it learns about an agent's own."""
+        return [{'bridge': b.key, 'end': role, 'uai': list(end.uai), 'definition': end.definition.model_dump(mode='json')}
+                for b in self.config.bridges for role, end in (('source', b.source), ('target', b.target)) if end.definition is not None]
+
     @RPC.export
     def list_bridges(self) -> list[dict]:
         """The configured bridges, with their resolved ends and the chains used so far."""
