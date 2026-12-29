@@ -60,7 +60,8 @@ except PackageNotFoundError:
     from volttron.platform.vip.agent import Core, Agent, RPC
 
 from icm.resources.openfmb import bus as openfmb_bus
-from icm.resources.assembler import Assembler, Ticker
+from icm.resources.assembler import Assembler
+from icm.resources.delivery import AssembledDelivery
 from icm.resources.resource import ALL, MULTI, DriverSeeder, ResourceWriter, device_topic, message_values, same_value
 from icm.transforms import functions as transform_functions
 from icm.transforms.parser import TransformParser
@@ -141,7 +142,7 @@ class Bridge:
     callbacks: list = field(default_factory=list)
     stopped: bool = False       # set by _stop_bridge; a late message on a subscription not yet dropped is ignored
     assembler: Any = None       # when the bridge has a delivery policy other than each: decides when arrivals become a message
-    ticker: Any = None          # runs the assembler's clock for complete(max_wait) and interval
+    delivery: Any = None        # runs the assembler: its clock (complete's max_wait, interval), seeding and emits
     seeder: Any = None          # a device source's last values from the driver, for what was published before we listened
     # Relays of one bridge run in order, one at a time, in their own greenlets: a slow write (a batch of DNP3 operates
     # can take minutes) must not hold the agent's subscription loop, which delivers every bridge's messages.
@@ -323,8 +324,15 @@ class ResourceBridgeAgent(Agent):
         bridge = Bridge(config, source, target)
         if config.delivery is not None and config.delivery.kind != 'each':
             bridge.assembler = Assembler(config.delivery, config.points or ())
-            if config.delivery.kind == 'interval':
-                self._arm_ticker(bridge)
+
+            def deliver(emit, topic: str | None = None, _bridge=bridge):
+                if _bridge.stopped:
+                    return None
+                return self._deliver(_bridge, topic or _bridge.source.topics[0], emit.values, emit.as_header())
+            # The clock delivers under the bridge's lock, like a relay: emits from arrivals and from the clock never
+            # interleave with a write under way.
+            bridge.delivery = AssembledDelivery(bridge.assembler, deliver, lock=bridge.lock,
+                                                label=f'Bridge {bridge.key}')
         if not target.bus:
             self._writer_for(target.key, target.rpc_topic, target.publication_topic)   # start learning what it holds
         for topic in source.topics:
@@ -341,6 +349,9 @@ class ResourceBridgeAgent(Agent):
                                          lambda: None if bridge.stopped else bridge.assembler, label=f'Bridge {bridge.key}',
                                          grow_required=config.delivery.kind in ('merge', 'trigger'), spawn=self.core.spawn)
             bridge.seeder.request(config.points or None)
+            bridge.delivery.seeder = bridge.seeder
+        if bridge.delivery is not None:
+            bridge.delivery.start()             # an interval policy emits from the start
         self.bridges[bridge.key] = bridge
         _log.info(f'Bridge {bridge.key}: {source.topics[0]} ({source.format}) -> '
                   f'{target.topics[0] if target.bus else target.rpc_topic} ({target.format}).')
@@ -348,25 +359,10 @@ class ResourceBridgeAgent(Agent):
             self.vip.health.set_status(STATUS_GOOD, f'{len(self.bridges)} bridge(s) running.')
         return bridge
 
-    def _arm_ticker(self, bridge: Bridge) -> None:
-        """Run the assembler's clock when its policy needs one (complete with max_wait, interval): a due emit is relayed
-        like an arrival, under the bridge's lock."""
-        if bridge.assembler is None or bridge.ticker is not None or bridge.assembler.next_due() is None:
-            return
-
-        def on_due(emit):
-            with bridge.lock:
-                if not bridge.stopped:
-                    self._deliver(bridge, bridge.source.topics[0], emit.values, emit.as_header())
-                    self._seed_missing(bridge, emit.missing)
-        bridge.ticker = Ticker(bridge.assembler, on_due)
-        bridge.ticker.start()
-
     def _stop_bridge(self, bridge: Bridge):
         bridge.stopped = True               # from here on its handlers ignore messages, whatever the unsubscribe does
-        if bridge.ticker is not None:
-            bridge.ticker.cancel()
-            bridge.ticker = None
+        if bridge.delivery is not None:
+            bridge.delivery.stop()
         for topic, handle in bridge.callbacks:
             try:
                 self.vip.pubsub.unsubscribe(peer='pubsub', prefix=topic, callback=handle)
@@ -397,29 +393,16 @@ class ResourceBridgeAgent(Agent):
             values = self._without_echoes(bridge.source.key, values)
         if not values:
             return None
-        assembly = None
-        if bridge.assembler is not None:
+        if bridge.delivery is not None:
             if not bridge.source.bus and bridge.assembler.policy.kind in ('merge', 'trigger'):
                 # A device's state is the whole of its points, and a device publishes what changed (a served
                 # outstation pushes one point per write). Merging over every point seen gives the chain the device,
                 # not the arrival: a stored curve reaches the hub whole, with the index the function names.
-                bridge.assembler.required = bridge.assembler.required | frozenset(values)
-            emit = bridge.assembler.offer(values)
-            self._arm_ticker(bridge)
-            if emit is None:
-                self._seed_missing(bridge, bridge.assembler.missing())    # e.g. complete waiting for a poll_once point
-                return None                                               # the policy is still waiting
-            values, assembly = emit.values, emit.as_header()
-            result = self._deliver(bridge, topic, values, assembly)
-            self._seed_missing(bridge, bridge.assembler.missing())        # the chain may have named fields not yet known
-            return result
-        return self._deliver(bridge, topic, values, assembly)
-
-    @staticmethod
-    def _seed_missing(bridge: Bridge, missing) -> None:
-        """Ask the driver for required fields the assembler has no value for (the seeder rate-limits the asks)."""
-        if bridge.seeder is not None and missing:
-            bridge.seeder.request(missing)
+                bridge.delivery.widen(required=values)
+            # None while the policy is still waiting. Missing fields (a poll_once point complete waits for, fields the
+            # chain names but no arrival had) are asked of the seeder after each arrival and each emit.
+            return bridge.delivery.offer(values, topic=topic)
+        return self._deliver(bridge, topic, values)
 
     def _deliver(self, bridge: Bridge, topic: str, values: dict, assembly: dict | None = None) -> WriteResult | None:
         """Run the chain on an assembled set of values and write or publish the result."""
@@ -548,15 +531,14 @@ class ResourceBridgeAgent(Agent):
                       list(resolved.get('path') or [bridge.source.format, bridge.target.format]), float(resolved.get('retention', 1.0)),
                       frozenset(parser.target_references))
         bridge.chains[key] = chain
-        if bridge.assembler is not None and resolved.get('transform'):
+        if bridge.delivery is not None and resolved.get('transform'):
             # The fields the chain reads are what a complete/merge/trigger policy waits for or fills in, and so are the
             # source fields the registers its expressions refer to come from (a scale factor, a rating, traced back
             # from a later stage); complete does not wait for those.
             sources = parser.field_map(resolved['transform']).sources()
             read = frozenset(str(src[0]) for src in sources if src and str(src[0]) != '#')
             references = frozenset(parser.source_references(resolved['transform']))
-            bridge.assembler.required = bridge.assembler.required | read | references
-            bridge.assembler.context = bridge.assembler.context | (references - read)
+            bridge.delivery.widen(required=read | references, context=references - read)
         while len(bridge.chains) > self.config.chain_cache_size:
             bridge.chains.popitem(last=False)
         _log.info(f'Bridge {bridge.key}: {" -> ".join(chain.path)} retains {chain.retention:.0%} of {len(fields)} fields.')

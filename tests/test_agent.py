@@ -400,20 +400,34 @@ def test_complete_delivery_waits_for_the_fields_the_chain_reads(world):
     assert report['assembly']['reason'] == 'complete' and report['assembly']['fresh'] == ['Hz'] and report['assembly']['merged'] == ['W']
 
 
-def test_interval_delivery_runs_a_ticker_and_stops_with_the_bridge(world):
+def test_interval_delivery_runs_on_the_clock_and_stops_with_the_bridge(world):
     gevent = pytest.importorskip('gevent')
     a, fake = world
     configure(a, delivery={'kind': 'interval', 'interval': 0.2})
     bridge = a.bridges['pv_to_mirror']
-    assert bridge.ticker is not None
+    assert bridge.delivery.armed
     fake.subscriptions['devices/site1/pv/multi']('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1000}, {}])
     before = len(writes(fake))
     gevent.sleep(0.5)
     assert len(writes(fake)) > before                    # written on the clock, not on arrival
     a.configure_main(None, 'UPDATE', {'bridges': []})
-    assert bridge.ticker is None and bridge.stopped
+    assert not bridge.delivery.armed and bridge.stopped
     n = len(writes(fake)); gevent.sleep(0.3)
     assert len(writes(fake)) == n
+
+
+def test_every_complete_window_is_written_at_its_own_max_wait(world):
+    gevent = pytest.importorskip('gevent')
+    a, fake = world
+    configure(a, delivery={'kind': 'complete', 'max_wait': 0.1})
+    publish = fake.subscriptions['devices/site1/pv/multi']
+    for window in range(4):
+        publish('pubsub', 'platform.driver', 'bus', 'devices/site1/pv/multi', {}, [{'W': 1000 + window}, {}])
+        gevent.sleep(0.25)
+    reports = [m for t, m in fake.published if t.startswith('resource_bridge/')]
+    # The first arrival learns the chain's fields (nothing was required before it), so it is complete; Hz never
+    # arrives, so every window after it ends by its own max_wait.
+    assert [r['assembly']['reason'] for r in reports] == ['complete'] + ['max_wait'] * 3
 
 
 def test_delivery_policy_is_validated_in_configuration():
