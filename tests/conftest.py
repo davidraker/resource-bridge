@@ -2,4 +2,14 @@
 gevent-patches the session as an agent's process is patched and resets the protocol proxy managers after each module."""
 import importlib.util
 
-pytest_plugins = ['interoperability.testing.plugin'] if importlib.util.find_spec('interoperability') else []
+
+def _has(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:                     # the parent package is missing
+        return False
+
+
+# The service's testing package, not just the service: a service installed without interoperability.testing would make
+# loading the plugin fail and take every test of this suite with it.
+pytest_plugins = ['interoperability.testing.plugin'] if _has('interoperability.testing') else []
