@@ -599,11 +599,16 @@ class ResourceBridgeAgent(Agent):
 
     @RPC.export
     def relay_message(self, bridge: str, message, headers: dict | None = None) -> dict:
-        """Push one message through a bridge as if its source had published it."""
+        """Push one message through a bridge as if its source had published it. Like the source's own messages, it
+        waits for the bridge's lock (see Bridge.lock): a relay or clock emit under way finishes first, and this one is
+        not interleaved with it."""
         found = self.bridges.get(bridge)
         if found is None:
             raise ValueError(f'No active bridge named {bridge!r}; active: {sorted(self.bridges)}')
-        result = self.relay(found, found.source.topics[0], message, headers)
+        with found.lock:
+            if found.stopped:
+                raise ValueError(f'Bridge {bridge!r} was stopped before the message could be relayed.')
+            result = self.relay(found, found.source.topics[0], message, headers)
         return result.as_dict() if result else WriteResult().as_dict()
 
     @RPC.export

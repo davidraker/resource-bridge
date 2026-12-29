@@ -2,6 +2,8 @@
 service, subscribe to the source's publications and write the chain's output through the driver."""
 from unittest import mock
 
+import time
+
 import pytest
 
 from resource_bridge import agent as agent_module
@@ -208,6 +210,58 @@ def test_ends_that_cannot_be_bridged_are_reported(world):
     assert a.vip.health.set_status.call_args_list[0].args[0] == 'BAD'
     with pytest.raises(ValueError):
         a.relay_message('off', [{'W': 1}, {}])
+
+
+def _slow_writes(fake, seconds):
+    """Make the driver's set_multiple_points take ``seconds`` and record when each write started and ended."""
+    import gevent
+    spans, rpc_call = [], fake.rpc_call
+
+    def slow(peer, method, *args, **kwargs):
+        reply = rpc_call(peer, method, *args, **kwargs)
+        if method == 'set_multiple_points':
+            answer = reply.get.return_value
+
+            def get(*_, **__):
+                start = time.monotonic()
+                gevent.sleep(seconds)
+                spans.append((start, time.monotonic(), dict(args[1])))
+                return answer
+            reply.get.side_effect = get
+        return reply
+    fake.rpc_call = slow
+    return spans
+
+
+def test_relay_message_waits_for_a_relay_under_way(world):
+    gevent = pytest.importorskip('gevent')
+    a, fake = world
+    configure(a)
+    a.vip.rpc.call.side_effect = lambda *args, **kwargs: fake.rpc_call(*args, **kwargs)
+    spans = _slow_writes(fake, 0.2)
+    bridge = a.bridges['pv_to_mirror']
+    source = gevent.spawn(a._relay_in_order, bridge, 'devices/site1/pv/multi', [{'W': 1000}, {}], {})
+    gevent.sleep(0.05)                                   # the source's relay is now waiting on its write
+    manual = gevent.spawn(a.relay_message, 'pv_to_mirror', [{'W': 2000}, {}])
+    gevent.joinall([source, manual], raise_error=True)
+    assert [span[2]['M_W'] for span in spans] == [2000, 4000]
+    assert spans[0][1] <= spans[1][0], 'the manual write started only after the source write had finished'
+
+
+def test_relay_message_refuses_a_bridge_stopped_while_it_waited(world):
+    gevent = pytest.importorskip('gevent')
+    a, fake = world
+    configure(a)
+    a.vip.rpc.call.side_effect = lambda *args, **kwargs: fake.rpc_call(*args, **kwargs)
+    _slow_writes(fake, 0.2)
+    bridge = a.bridges['pv_to_mirror']
+    source = gevent.spawn(a._relay_in_order, bridge, 'devices/site1/pv/multi', [{'W': 1000}, {}], {})
+    gevent.sleep(0.05)
+    manual = gevent.spawn(a.relay_message, 'pv_to_mirror', [{'W': 2000}, {}])
+    gevent.sleep(0.05)                                   # the manual message is waiting for the lock
+    a.configure_main(None, 'UPDATE', {'bridges': []})
+    gevent.joinall([source, manual])
+    assert isinstance(manual.exception, ValueError) and 'stopped' in str(manual.exception)
 
 
 def test_reconfiguration_replaces_bridges(world):

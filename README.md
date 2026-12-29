@@ -136,7 +136,8 @@ still missing later are asked for again, backing off from 1 s to 60 s.
 
 - `list_bridges()`: the configured bridges, their resolved ends and the chains used so far.
 - `relay_message(bridge, message, headers=None)`: push one message through a bridge as if its source
-  had published it.
+  had published it. It takes its turn like the source's own messages: a relay or timed emit under way
+  on that bridge finishes first.
 - `write(uai, message, as_format=None)`: write a protocol message (in `as_format`, or the format
   of the outermost alias in `uai`) to the device the UAI leads to. Returns the write result with the
   chain's path and retention.
