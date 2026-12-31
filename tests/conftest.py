@@ -10,6 +10,6 @@ def _has(module: str) -> bool:
         return False
 
 
-# The service's testing package, not just the service: a service installed without interoperability.testing would make
-# loading the plugin fail and take every test of this suite with it.
-pytest_plugins = ['interoperability.testing.plugin'] if _has('interoperability.testing') else []
+# The service's testing package, not just the service: a service installed without presentation_service.testing would
+# make loading the plugin fail and take every test of this suite with it.
+pytest_plugins = ['presentation_service.testing.plugin'] if _has('presentation_service.testing') else []

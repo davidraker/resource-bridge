@@ -1,6 +1,6 @@
 """The interoperability service's end-to-end matrix with the Resource Bridge doing the writes.
 
-``interoperability.testing`` (the service's ``e2e`` extra) stands up the Modbus, DNP3 and 2030.5 interfaces in both
+``presentation_service.testing`` (the service's ``e2e`` extra) stands up the Modbus, DNP3 and 2030.5 interfaces in both
 roles through real proxies and the service in-process, VOLTTRON's bus stubbed. A ResourceBridgeAgent is configured with
 one bridge per device-to-device path and every source publication is delivered to it; in ``bus`` mode its bus-end
 bridges also carry the OpenFMB paths over OpenFMB-on-the-VOLTTRON-bus topics, the Message Bus Adapter relaying. One
@@ -8,10 +8,10 @@ test per path, per mode. Skipped when the service or the driver stack is not ins
 """
 import pytest
 
-pytest.importorskip('interoperability.testing.paths')
+pytest.importorskip('presentation_service.testing.paths')
 
-from interoperability.testing.naming import DEVICES, bridge_name    # noqa: E402
-from interoperability.testing.paths import MatrixOptions, matrix_paths  # noqa: E402
+from presentation_service.testing.naming import DEVICES, bridge_name    # noqa: E402
+from presentation_service.testing.paths import MatrixOptions, matrix_paths  # noqa: E402
 
 
 @pytest.fixture(scope='module', params=['harness', 'bus'])
